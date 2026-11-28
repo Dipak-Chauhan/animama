@@ -2536,22 +2536,50 @@ the `@complete-anima` journeys, any browser look at the interface of Phases
 
 #### Found in the owner's testing, 2026-11-28
 
-On the task stack the owner's first request on a key-based Claude model
-(`claude-haiku-5-5`) failed at once with `generation_run_failed`, before any
-model request. The Anthropic adapter sent every tool as a strict tool, and
-the strict schema conversion rejects `edit_draft` (its `value` has no type)
-and would close `submit_draft`'s clip to an empty object. So no run on a
-Claude key model could have written a draft since Phase 4 listed those
-models. The live key-model check (G2) had not been run, and no test built
-an assistant request through that adapter.
+On the task stack the owner's request to revise a draft on a key-based
+Claude model (`claude-haiku-5-5`) failed at once with
+`generation_run_failed`, before any model request (the log names a
+`ValueError` in the adapter's schema conversion). The Anthropic adapter sent
+every tool as a strict tool, and the conversion rejects `edit_draft`, whose
+`value` has no type. Every revise, repair and review pass offers that tool,
+so each failed before its request. A write pass for a new draft did send its
+request, with `submit_draft`'s clip closed to an empty object, so it could
+spend up to eight responses and end without a valid draft. No run on a
+Claude key model could have produced a draft since Phase 4 listed those
+models. The live key-model check (G2) had not been run. Two tests ran a
+write pass through that adapter but compared tool names only; none checked
+the tool schemas there or built another pass's request through it.
 
-Fix: the adapter sends a tool that declares `strict: false` with its schema
-as written and without `strict`. Only the assistant's tools declare it, so
-chat and Memory Manager requests are unchanged. Tests in
+Fix (`3225884eb`): the adapter sends a tool that declares `strict: false`
+with its schema as written and without `strict`. Only the assistant's tools
+declare it, so chat and Memory Manager requests are unchanged. Tests in
 `tests/test_anthropic_messages_client.py` build each pass's request for both
 intents through the adapter and fail without the fix (9 failed, then 58
-passed); ruff, the format check and mypy pass on the touched files. Not
-verified: a live run on a Claude key model, which still waits for G2.
+passed); ruff, the format check and mypy pass on the touched files.
+
+A targeted independent recheck of the commit found the code correct and
+without effect on other callers, and one Required record correction (PT-F1:
+the first version of this record said no test used the adapter and gave one
+cause for every pass), made here. Its Optional findings are not acted on
+and are for the live check to watch:
+
+- **PT-F2.** If a model streams tool arguments that are not valid JSON, the
+  SDK raises an error the adapter does not catch, and the run ends as
+  `generation_run_failed` instead of a refused tool call. Expected to be
+  rare.
+- **PT-F3.** No test drives a revise, repair or review pass, review sheets
+  or reference images through the Anthropic adapter end to end. The
+  reviewer built both rounds of a review pass by hand and found no defect.
+- **PT-F4.** A pass request carries chat's server-side compaction; a pass
+  above the trigger would have its clip summarised mid-pass. Unlikely.
+- **PT-F5.** A reply cut at the output cap reads as "no valid draft", not as
+  truncated.
+- **PT-F6.** A whole clip may arrive as one late burst; whether the
+  60-second read gap always holds is unverified.
+- **PT-F7.** A review sheet of up to 2,048 pixels may be scaled down by a
+  Claude model; unverified against current limits.
+
+Not verified: a live run on a Claude key model, which still waits for G2.
 
 ### Gates
 
