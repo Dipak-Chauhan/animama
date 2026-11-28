@@ -1,0 +1,823 @@
+# Local voices through an audio.cpp server: execution plan
+
+Status: Draft for owner review (2026-11-28). No phase is authorized yet.
+
+Source agreement: [spec](audiocpp-tts-spec.md), agreed by the owner on
+2026-11-27 (D1–D19) and revised on 2026-11-28 (D20–D21: a separately run
+audio.cpp server, no bundled engine). `workspace-setup` publishes it as the
+parent issue; the issue is then authoritative and the spec file a snapshot.
+
+Authorized scope: none until the owner approves this plan and runs
+`/implement`. Explicit gates, preserved unless the owner changes them:
+
+- **G1 — Pocket parity listening (owner, after Phase 1, before Phase 5).**
+- **G2 — acceptance on the M5 (owner, after the final integration review):**
+  a desktop build from this branch with a real audio.cpp server.
+- **G3 — Windows check (owner):** the same flow on the Windows PC from source.
+- **Downloads:** every new download (the audio.cpp source archive and its
+  server-frontends module for the Phase 1 build, any model file) is named with
+  its source and size and approved before it runs, unless `/implement`
+  approves a list.
+- **Electron windows:** the agent asks before driving a real Electron window.
+
+Exact-candidate merge approval stays separate. The final desktop release is
+unaffected: nothing here changes what the desktop runtime ships.
+
+Planning baseline: `origin/main` at `a9834ae96`; branch
+`feat/audiocpp-own-server` in worktree `stoic-hypatia-5417de`; no Compose stack
+yet. The code survey below was taken at `4ba6db1c5`, 86 commits earlier; the
+touched areas changed little since (one import in `product_http/ports.py`, new
+migrations `0003` and `0004`), but each phase re-checks its line references.
+Superseded drafts for a bundled engine remain uncommitted on `feat/audiocpp-tts`
+in worktree `audio-cpp-intent-discovery-7e6cda`; they are history, not inputs.
+
+## Purpose and context
+
+After this plan, an installation owner who runs an audio.cpp server on the same
+computer can give Animama its address and an optional token. Animama then
+offers an **audio.cpp** voice: the owner picks one of the server's models and a
+voice per Anima, including a voice cloned from a recording, and replies stream
+from the server with lip-sync at the model's own sample rate. When that server
+serves Pocket, Pocket TTS speaks through it, much faster than the
+single-threaded browser engine, which remains the fallback. Animama ships,
+downloads and launches nothing of audio.cpp. Hosted compositions are unchanged.
+
+Ownership and boundaries:
+
+- **Backend** (`src/backend/animama/`): the server setting and token, the
+  audio.cpp client, model and voice discovery, family metadata, the
+  finalized-speech provider and Pocket's server mode.
+- **Frontend** (`src/frontend/web/`, `src/frontend/packages/`): provider choice,
+  the server settings, per-Anima voices, clones, playback at the server's
+  sample rate, lip-sync and the browser Pocket fallback. The generated client
+  is regenerated offline, never hand-edited.
+- **Desktop** (`src/frontend/desktop/`): only the token's vault entry and its
+  field in the credentials panel. No process, runtime or packaging change.
+- **Rules:**
+  - Only the backend talks to the server, and only on this computer.
+  - The token goes only to the configured server's origin, never to the
+    browser, the database or a log.
+  - No request names a file path. Clones go inline; built-in voices go by name.
+  - Server responses are untrusted input: bounded and validated.
+  - No Cloud change (D1). A hosted composition supplies no audio.cpp port and
+    reports no audio.cpp capability.
+
+## Progress
+
+- [ ] Phase 1: Server contract proofs (research; live contract tests).
+- [ ] Gate G1: owner listening check of server against browser Pocket.
+- [ ] Phase 2: Server setting, token, client and discovery (backend).
+- [ ] Phase 3: The audio.cpp voice on the finalized-speech path (backend).
+- [ ] Phase 4: The audio.cpp voice in the app (frontend and desktop vault).
+- [ ] Phase 5: Pocket through the server, with browser fallback (needs G1).
+- [ ] Phase 6: Guidance, documentation and ADR.
+- [ ] Final integration review, then the full pre-push suite (after asking
+      the owner).
+- [ ] Gates G2 and G3.
+
+## Surprises & Discoveries
+
+Planning survey, 2026-11-27 (code at `4ba6db1c5`) and 2026-11-28. Paths are
+relative to the owning package unless stated.
+
+**audio.cpp server (v0.9.6 source, read-only review):**
+
+- **No security model, by design.** No authentication, token, Host or Origin
+  check. `POST /v1/audio/speech` parses JSON whatever the Content-Type, so a web
+  page can send blind cross-site requests, and DNS rebinding gives a page full
+  access. The maintainer leaves security to a gateway
+  ([0xShug0/audio.cpp#1093](https://github.com/0xShug0/audio.cpp/issues/1093))
+  and calls the server "intentionally designed without a security model"
+  ([0xShug0/audio.cpp#1151](https://github.com/0xShug0/audio.cpp/issues/1151)).
+- **Optional protection exists upstream.** A `bearer_auth` server-frontend
+  module ([0xShug0/audio.cpp-server-frontends#2](https://github.com/0xShug0/audio.cpp-server-frontends/pull/2),
+  merged 2026-10-26) requires `Authorization: Bearer <token>` (token from
+  `AUDIOCPP_BEARER_AUTH_TOKEN`), answers 401 or 403, leaves `GET /health` public
+  by default, and can allow or deny routes. Neither upstream release binaries
+  nor the documented frontends Docker images include it, so using it means
+  building audio.cpp with server frontends.
+- **Path inputs.** Requests may name server-side paths (`voice_ref` strings or
+  `type: path`, Pocket's `voice_embedding_file`, `noise_file` and
+  `export_voice_state_file`, which writes a file). Animama never sends these.
+- **Discovery.**
+  - `GET /health`: version, git revision, backend, number of models.
+  - `GET /v1/models`: `id`, `family`, `task`, `mode`, `loaded`, `configured`,
+    `path`; `?include_params=true` adds the model spec's request parameters
+    (expected to carry built-in voice IDs; Phase 1 confirms).
+  - `GET /v1/audio/voices?model=`: presets, a package's `embeddings/` voices
+    (not when the configured path is a GGUF file) and `voice_dir` WAVs.
+- **Streaming.** SSE (`speech.audio.delta` with base64 PCM16,
+  `speech.audio.done`, or an `error` event) reports failures; raw PCM ends
+  silently on error, so the client uses SSE. Audio is 16-bit little-endian at
+  the model's native rate, with no rate or channel field and no resampling. A
+  non-streamed WAV response carries the rate in its header.
+- **Concurrency and errors.** Each model serves one request at a time; others
+  wait up to `busy_timeout_ms` (a request may ask for less). Closing the
+  connection aborts a streaming run. An unknown model or failed load returns
+  500, memory refusal and busy return 503, invalid requests 400.
+- **Models need a restart.** Models come from a JSON config; adding one means
+  editing it and restarting the server.
+- **Pocket voices.**
+  - Exactly one voice source per request.
+  - A voice name maps to `embeddings/<name>.safetensors` in the Pocket package.
+  - `voice_ref` WAV (base64, at most 5 MiB decoded) is cloned with Pocket's
+    Mimi encoder, and prepared voices are cached per session.
+  - Pocket ignores `reference_text`.
+  - Upstream GGUF packages ship only `alba` and `cosette`. Animama's 38 voices
+    are its own voice-state files with the same layout.
+- **Releases.** The upstream macOS release targets macOS 13.3, is ad-hoc
+  signed only (not notarized) and leaves `ENGINE_ENABLE_NATIVE_CPU` on. Owners
+  who download it must allow it in System Settings, or build it.
+
+**Backend:**
+
+- **Finalized speech is Gemini-specific.**
+  - `FinalizedSpeechPort` (`product_http/ports.py:265`) is exposed only as
+    `ChatTurnServices.gemini_speech` (`ports.py:489`).
+  - `FinalizedTtsStreamBootstrap` (`product_http/chat/tts.py:371-731`)
+    hard-codes Gemini's name, codes, model, voice,
+    `ProviderSpeechText("gemini")` and `pcm_24000`.
+  - Its batching, silence, cancellation and ordering (`tts.py:309-480`) are
+    already provider-neutral.
+  - Server-spoken providers are `{"elevenlabs", "gemini"}` (`tts.py:72`).
+- **24 kHz is assumed in the backend.** `server/finalized_speech.py:10-20` uses
+  9,600-byte frames and `pcm_24000`; silence is 24 kHz (`tts.py:66, 607-621`);
+  `sse_events.py:274-302` has Gemini defaults.
+- **Dispatch.** `app/contracts/dispatch.py:17` (provider Literal) and
+  `app/chat/options.py:192-209` drop unknown providers. `transport` is parsed
+  but unused.
+- **Tags and text.**
+  - `ProviderSpeechText` (`domain/audio_tags.py:260-309`) raises for providers
+    other than Gemini and ElevenLabs.
+  - `strip_audio_tags` exists.
+  - `gemini_speaking_style` (`app/voice_emotional_tone.py:112-137`) builds the
+    style sentence.
+  - Pocket's number spell-out exists only in the browser
+    (`web/src/lib/speech/pocket-speech-text.ts`).
+- **Voices and content.**
+  - Anima voices live in `anima_settings.preferences.speech` (unvalidated JSON;
+    `speech.gemini.voice` precedent, `tts.py:131-140`).
+  - There is one `voice` loadout slot (database CHECK).
+  - A Pocket clone is codec `pocket-tts-catalog-v1` with a `pocket_voice_catalog`
+    `.bin` (Animama's own embedding format) and an optional `source_sample`
+    (`app/services/content_voice.py:15-41`); other codecs are not validated.
+  - Package export keeps only Pocket voices
+    (`adapters/repositories/sqlalchemy/anima_package_source_repo.py:71-82`).
+- **Pocket voice files.** Core voices are
+  `<web root>/onnx/models/pocket-tts/voices/<id>.safetensors`; downloaded voices
+  are model assets at `<data root>/internal/model-assets/pocket-voice-<id>/<sha256>`
+  with no extension. Downloadable voices stop being downloadable when Animama's
+  downloads end.
+- **Addresses and keys.**
+  - `normalize_base_url` (`app/services/model_configuration_service.py:198`)
+    checks syntax only.
+  - `is_this_computer(canonical_origin(url))` (`app/model_clients/key_origins.py:19, 73`)
+    accepts localhost, `*.localhost`, loopback and `host.docker.internal`.
+  - `ELEVENLABS_API_KEY` and `GEMINI_API_KEY` are deliverable process
+    credentials (`app/model_clients/credential_store.py:30-31, 106, 128`),
+    stored in the desktop vault (`desktop/src/main-process/runtime/vault.ts:91-97`)
+    and passed through Compose (`docker-compose.yml:72`).
+  - `web_search_settings` is the precedent for a single-row settings table.
+- **Migrations.** The latest is `0004_content_generation`.
+- **Contract version.** `contracts/versions.json` has `local-http` at 27.0.0.
+
+**Frontend:**
+
+- **Provider routing.**
+  - Providers are listed in `web/src/lib/speech/tts-provider.ts`; Gemini is
+    offered by capability and never chosen automatically.
+  - `useTtsPlayback.ts` routes by provider string, and `"pocket_tts"` always
+    means the browser engine.
+  - product-ui fixes the finalized mode per run
+    (`useProductChatSession.ts:999-1003`).
+- **Fixed playback format.** `useFinalizedTtsRuntime.ts` hard-codes 24 kHz mono,
+  decodes in host byte order and tags the PCM tap `gemini`. Lip-sync already
+  works at any rate per run (`lib/lipsync/lipsync-runs.ts:92-96`).
+- **Fallback.**
+  - `onTtsError` (`useProductChatSession.ts:1340-1352`) marks the run skipped,
+    with no Pocket fallback.
+  - `fallBackToPocketTts` (`useTtsPlayback.ts:1642-1695`) covers only
+    ElevenLabs and is refused once audio has started.
+  - `runSpeechTextRef` holds the reply's full speech text.
+- **Clones.** Clones are uploaded files (wav, mp3, ogg), encoded in the
+  browser, and keep their recording as `source_sample`. There is no transcript
+  field, and the clone list filters by the Pocket codec.
+- **Settings.**
+  - App Settings writes the resolved provider back when it opens
+    (`ApplicationSettingsModal.tsx:817-843`).
+  - The per-Anima voice section is `VoiceLoadoutSection.tsx`.
+  - Desktop keys are edited in `ui/settings/DesktopCredentialsPanel.tsx`.
+  - Setup and Create Anima offer only Pocket and ElevenLabs.
+- **Request validation.** The browser's zod request validation rejects new
+  dispatch values until the client is regenerated.
+
+## Decision Log
+
+Spec decisions D1–D21 are in the
+[spec](audiocpp-tts-spec.md#open-questions-and-decisions). Planning decisions
+(proposed in this plan; the owner's approval of the plan accepts them):
+
+- **P1 — storage.** Migration `0005_audiocpp_server` adds a single-row
+  `audiocpp_server_settings` table: `base_url` (nullable) and
+  `pocket_model_id` (nullable). The URL must pass `normalize_base_url` and
+  `is_this_computer(canonical_origin(url))`; anything else is refused with a
+  clear code. Clearing the URL turns the feature off.
+- **P2 — the token is a deliverable credential.** `AUDIOCPP_API_TOKEN` joins
+  `ELEVENLABS_API_KEY` and `GEMINI_API_KEY`:
+  - on desktop, a vault entry `audiocpp` delivered to the backend like the
+    others, applied without a restart;
+  - on self-host, an environment variable passed through Compose;
+  - read only by the audio.cpp client, sent only when the request's origin is
+    the saved server's canonical origin (the same origin rule as connection
+    keys), never logged and never returned to the browser, which sees only
+    whether it is set;
+  - not nameable by owner model connections.
+- **P3 — client.** `adapters/voice/audiocpp_client.py`, an httpx client for
+  `/health`, `/v1/models`, `/v1/audio/voices` and SSE `/v1/audio/speech`:
+  - bearer token when set; connect and read timeouts; a per-request
+    `busy_timeout_ms` of 30 s;
+  - parses SSE into PCM16 chunks, done and error;
+  - bounds every response: model and voice lists by count and size, audio per
+    request by duration (2 minutes) and bytes, base64 by size;
+  - maps failures to codes (P7);
+  - never sends a path-valued field; a unit test asserts every request body
+    against an allowlist of fields.
+- **P4 — family metadata.** `scripts/models/audiocpp_families.py`
+  (`generate`/`check`) writes `src/backend/animama/resources/audiocpp-families.v1.json`
+  (schema `animama-audiocpp-families/1`) from audio.cpp v0.9.6's model specs
+  and its licence table at the same tag. Per family: display name, languages,
+  licence (name, commercial use yes/no/conditional/unclear, link), clone
+  support, whether cloning needs `reference_text`, built-in voice IDs where the
+  spec lists them, known output rate and channels per variant,
+  `confirmed_style` variant rules (Qwen3-TTS 1.7B CustomVoice, BreezeTTS 2),
+  and `measured_memory_gb` from the 2026-11-27 bake-off (D15). An unknown
+  family gets defaults: plain text, no memory, the server's own voice list.
+- **P5 — model identity and rate (Q4).** Phase 1 decides between two rules; the
+  plan assumes the second unless the first proves reliable:
+  1. identify the variant from `GET /v1/models?include_session_options=true`
+     or the model path's file name, and take the rate from P4;
+  2. probe each model once with a one-word non-streamed request, read the WAV
+     header's rate and channels, and cache them per server version and model
+     ID. The variant for R6 still comes from the file name; when unsure, plain
+     text.
+- **P6 — routes and capability.**
+  - `GET /v1/audiocpp`: whether a server is set, reachable, its version, the
+    chosen Pocket model, and a reason when not usable.
+  - `PUT /v1/audiocpp/server`: set or clear the address and the Pocket model.
+  - `GET /v1/audiocpp/models`: the server's text-to-speech models enriched
+    from P4 (Pocket models listed separately for the Pocket choice).
+  - `GET /v1/audiocpp/models/{id}/voices`: the model's voices.
+  - A local-only `audiocpp_tts` runtime capability (`configured`, `reachable`,
+    `pocket_ready`, `reason`), read per request with a short cache. Hosted
+    admission refuses it, like `gemini_tts`.
+  - `contracts/versions.json` `local-http` is bumped once for the PR.
+- **P7 — error codes.** `audiocpp_server_not_set`, `audiocpp_server_unreachable`,
+  `audiocpp_unauthorized` (401/403), `audiocpp_model_missing`,
+  `audiocpp_model_failed`, `audiocpp_insufficient_memory`, `audiocpp_busy`,
+  `audiocpp_stream_failed`, `audiocpp_unsupported_server` (unrecognised
+  responses), and for Pocket `pocket_voice_not_on_server`.
+- **P8 — native sample rate in the frames.** Frames declare
+  `output_format: pcm_<rate>`, mono s16le. The backend downmixes stereo and
+  frames by the run's rate; silence is generated at that rate; the browser
+  plays each run at its declared rate. Gemini stays `pcm_24000` and its golden
+  frames are unchanged. No resampling dependency is added.
+- **P9 — providers.**
+  - `audiocpp` is a finalized-speech provider, reached through a provider
+    descriptor in `FinalizedTtsStreamBootstrap` and an optional
+    `ChatTurnServices.audiocpp_speech` port (`None` for hosted).
+  - Pocket's server mode is requested with the existing `transport` field,
+    value `"server"`, carrying the voice the browser resolved; the backend
+    validates it.
+  - The chat model writes no audio tags for either (`app/chat/speech_tags.py`).
+  - A non-streaming model is called per segment without streaming, and its WAV
+    is framed the same way.
+- **P10 — speech text.** audio.cpp models get `strip_audio_tags` on the
+  emoji-free text. Pocket's server mode gets a Python port of
+  `spellOutEnglish(stripTags(text))`, checked by a shared fixture
+  (`tests/fixtures/pocket-speech-text-cases.json`) that the backend and the
+  browser both run. `part_text` is exactly the text spoken.
+- **P11 — per-Anima storage.** `speech.audiocpp = {model_id, voice: {kind:
+  "builtin", id} | {kind: "clone"}}` in Anima preferences; no migration. A
+  clone uses the existing voice slot; switching an Anima's provider asks before
+  unbinding a clone of the other codec, and the clone stays in the library.
+  audio.cpp choices are not exported in packages, so an imported Anima falls
+  back to the importer's defaults.
+- **P12 — clone references (R5, Q3).** When a clone is saved, the browser also
+  stores a WAV reference: mono 16-bit, at most 15 s and 5 MiB, file role
+  `engine_reference`.
+  - Pocket clones keep codec `pocket-tts-catalog-v1`, with the new role
+    optional.
+  - audio.cpp clones use a new codec `audiocpp-reference-v1` with
+    `source_sample`, `engine_reference` and `reference_transcript` (UTF-8 text).
+  - The owner types the transcript; it is required when P4 says the model needs
+    one, offered otherwise. Recordings of 5–15 s are recommended; longer ones
+    are trimmed. No automatic transcription.
+  - Clones saved before this change have no reference and use browser Pocket
+    (D4 allows it).
+  - Library and package export leave out audio.cpp clones and strip
+    `engine_reference`, as they strip source samples.
+- **P13 — Pocket voices on the server (Q2).** Phase 1 compares two routes:
+  1. **Installed voices (baseline).** `scripts/models/audiocpp_pocket_voices.py
+     install --package-dir <server's Pocket package directory>` copies
+     Animama's core voices, and any downloaded voices it finds, into
+     `embeddings/<id>.safetensors`. Animama requests a built-in voice by name.
+  2. **Inline recordings.** Animama sends the voice's pinned source recording
+     inline and the server clones it. Used only if Phase 1 shows it sounds the
+     same, since it needs no install step.
+
+  Either way, a voice the server lacks returns `pocket_voice_not_on_server`; that
+  reply falls back to browser Pocket and the session remembers the voice.
+- **P14 — settings placement.**
+  - **App Settings → Voice:** the provider option and an "audio.cpp server"
+    section: address, token (a field on desktop; the environment variable's
+    name on self-host), status and version, the Pocket model choice, the model
+    list with family information and the language notice, the no-token warning
+    and a link to the guidance.
+  - **The Anima's Voice section:** model and voice pickers, and audio.cpp
+    clones.
+  - **Unchanged:** Setup and Create Anima, as for Gemini.
+  - **No overwrite:** App Settings never rewrites a saved `audiocpp` choice
+    while the server is briefly unreachable.
+- **P15 — mid-reply Pocket fallback.** When the server fails during a reply,
+  browser Pocket speaks from the first part whose audio did not arrive, without
+  repeating earlier parts. While server mode is healthy, the browser engine is
+  not warmed up.
+- **P16 — tests.** Unit tests use a fake server (`tests/audiocpp_support.py`:
+  health, models, voices, SSE speech, WAV probes, 401, errors). A live contract
+  test (`tests/live/test_audiocpp_contract.py`) runs only when
+  `ANIMAMA_AUDIOCPP_SERVER_URL` (and optionally `AUDIOCPP_API_TOKEN`) is set.
+  Browser checks run on a task stack with a server at `host.docker.internal`.
+- **P17 — check cadence (owner direction, 2026-11-03).** Each phase runs the
+  checks its changes affect, and a checks subagent reruns them for high-risk
+  phases. The full pre-push suite runs once on the final candidate, after
+  asking the owner. Every phase records the unrun suite. This replaces SDLC's
+  per-phase full suite for this plan.
+- **P18 — no sample playback** for audio.cpp voices; a possible follow-up.
+- **P19 — ADR 0042** records connecting to an owner-run audio.cpp server
+  instead of bundling one, and why (no security model upstream, release
+  scope), with the token and no-path rules.
+- **P20 — one branch and PR:** `feat/audiocpp-own-server`.
+
+## Implementation orientation
+
+Backend paths are under `src/backend/animama/`, tests under `tests/`; frontend
+under `src/frontend/`. Line numbers are from the survey and are re-checked per
+phase.
+
+- **Finalized speech:**
+  - `product_http/ports.py:265, 456-489`;
+  - `product_http/chat/tts.py:66-154, 309-735`;
+  - `product_http/chat/stream.py` (turn wiring, cancellation, completion);
+  - `product_http/chat/sse_events.py:274-302, 344-387, 465-480`;
+  - `server/finalized_speech.py`;
+  - `server/gemini_tts_service.py` (the model for the adapter);
+  - `server/product_ports.py` (port wiring).
+- **Contracts:**
+  - `app/contracts/dispatch.py:13-38`;
+  - `app/chat/options.py:181-211`;
+  - `app/contracts/runtime_capabilities.py` and `server/runtime_capabilities.py`;
+  - `contracts/versions.json`.
+- **Text and tone:** `domain/audio_tags.py:239-309`;
+  `app/chat/speech_tags.py:79-90`; `app/voice_emotional_tone.py:112-137`.
+- **Voices and content:** `app/services/content_voice.py`;
+  `adapters/repositories/sqlalchemy/anima_package_source_repo.py:71-82`;
+  `app/services/content_package_export.py` (source-sample stripping).
+- **Settings, addresses and keys:**
+  - `app/services/model_configuration_service.py:198`;
+  - `app/model_clients/key_origins.py`, `credentials.py:61`,
+    `credential_store.py`;
+  - `orm/web_search_settings.py` and its service (single-row precedent);
+  - `migrations/versions/0004_content_generation.py` (latest);
+  - `docker-compose.yml:72` (key passthrough).
+- **Desktop:** `src/main-process/runtime/vault.ts:91-97`;
+  `web/src/ui/settings/DesktopCredentialsPanel.tsx`;
+  `shared/desktop-runtime.ts` (provider names).
+- **Frontend:**
+  - **provider and settings:** `web/src/lib/speech/tts-provider.ts`,
+    `web/src/lib/settings/preferences.ts`,
+    `web/src/ui/sidebar/ApplicationSettingsModal.tsx`,
+    `web/src/ui/animas/VoiceLoadoutSection.tsx`,
+    `web/src/ui/settings/SpeechLanguageNotice.tsx`;
+  - **session:** `web/src/ui/main/chat/useChatSession.ts`,
+    `web/src/lib/chat/chat-tts-dispatch.ts`,
+    `packages/product-ui/src/chat/{session-bindings,useProductChatSession}.ts`,
+    `packages/product-ui/src/query/mutations/useChatSse.ts`;
+  - **playback and lip-sync:** `web/src/hooks/{useTtsPlayback,useFinalizedTtsRuntime}.ts`,
+    `web/src/lib/lipsync/*`, `web/src/lib/speech/speech-pcm-tap.ts`;
+  - **Pocket and clones:** `web/src/lib/speech/pocket/*`,
+    `web/src/lib/runtime-content/mountedPocketVoice.ts`,
+    `web/src/ui/animas/VoiceCloneLibrary.tsx`,
+    `web/src/query/hooks/useVoiceClones.ts`;
+  - **errors and strings:** `web/src/lib/errors/userVisibleCodes.json`,
+    `web/src/locales/*`, `i18n/terms.json`;
+  - **hosted:** `web/src/app/hosted-runtime/hosted-composition.ts`.
+- **Tests to mirror:**
+  - backend: `tests/test_gemini_tts.py`, `tests/test_anima_chat_sse.py`
+    (finalized cases), `tests/test_chat_sse_golden.py`,
+    `tests/test_audio_tags.py`, `tests/test_speech_tags_prompt.py`,
+    `tests/test_model_key_destinations.py`, `tests/test_runtime_capabilities.py`,
+    `tests/test_web_search_api.py`, `tests/test_portable_anima_voice.py`,
+    `tests/test_content_package_voice_export.py`,
+    `tests/test_alembic_fresh_install.py`;
+  - frontend: `web/tests/speech/*`, `web/src/hooks/useTtsPlayback.test.tsx`,
+    `web/src/hooks/useFinalizedTtsRuntime.test.ts`,
+    `packages/product-ui/tests/chat-lifecycle.test.mjs`,
+    `web/src/ui/settings/DesktopCredentialsPanel.test.tsx`;
+  - desktop: `tests/runtime-state.test.ts` (vault entries).
+
+## Phased implementation
+
+Every phase records its checks in the check-record format (command, working
+directory, result, Git tree), its commits as `<type>(<scope>)[p#]: …`, and the
+unrun full suite (P17). Every new tracked file gets a
+`licenses/source-review.json` entry, and
+`python3 scripts/public-release/check_source.py` runs in each phase that adds
+one.
+
+### Phase 1: Server contract proofs
+
+Review tier: light (research plus test-only code: a live contract test and
+throwaway scripts). The final integration review covers it.
+
+Requirements: settles Q1, Q2, Q4, Q5 and Q6, and confirms P3, P5, P8 and P13
+before dependent phases. It uses the upstream v0.9.6 macOS release binary and
+the models already on the owner's machine from the bake-off, kept outside the
+repository.
+
+Steps:
+
+1. **Pocket parity (Q1, Q2).** For `eve`, `azelma` and `michael`, synthesize
+   the same three sentences three ways:
+   - the app's browser Pocket (a dev stack in the browser pane, PCM captured
+     with the lip-sync capture tool);
+   - the server with Animama's voice-state files installed in `embeddings/`
+     (P13 route 1);
+   - the server cloning each voice's pinned source recording inline (P13 route
+     2).
+
+   Compare transcribe-back character error, duration ratio, median pitch and
+   spectral centroid; repeat with the bf16 GGUF if q8_0 differs audibly. Build
+   a private A/B listening page for G1.
+2. **Server behaviours**, pinned in `tests/live/test_audiocpp_contract.py`:
+   - SSE delta, done and error events, and a failure mid-stream;
+   - the shapes of `/health`, `/v1/models` (with `include_params` and
+     `include_session_options`) and `/v1/audio/voices`, including where
+     built-in voice IDs appear;
+   - an unknown model (500), a busy model (503) and the busy timeout;
+   - closing the connection cancels the run;
+   - a non-streamed WAV gives the rate and channels (P5 rule 2), for every
+     model the bake-off used;
+   - Pocket by voice name from `embeddings/`, and by base64 `voice_ref`;
+   - a missing Pocket voice fails only its request, with which error.
+3. **Token.** After the source download is approved, build `audiocpp_server`
+   from the v0.9.6 tag with server frontends and the `bearer_auth` module.
+   Confirm 401 without the token, success with it, and the public `/health`.
+   Record the exact build commands for the guidance (Phase 6).
+4. **Compose reach (Q6).** From a task stack's backend container, reach a host
+   server bound to `127.0.0.1` through `host.docker.internal`, on the macOS
+   Docker runtime in use. Note the Linux bind guidance from Docker's docs.
+5. **GPU sharing (Q5).** With a task stack and the server, record the avatar's
+   frame rate (debug panel) while Pocket and Qwen3-TTS 1.7B CustomVoice speak,
+   against idle.
+
+Checks: the live contract test against the upstream binary
+(`ANIMAMA_AUDIOCPP_SERVER_URL=http://127.0.0.1:<port> uv run pytest -q tests/live/test_audiocpp_contract.py`),
+and again against the token build with `AUDIOCPP_API_TOKEN` set;
+`uv run ruff check tests/live/test_audiocpp_contract.py`.
+
+Completion: the findings and any revised P-decisions are recorded under
+Surprises and the Decision Log; P5 and P13 each name their chosen rule; the G1
+listening page is ready.
+
+Gate G1: the owner listens to server against browser Pocket and confirms that
+the built-in voices sound the same. If they do not, Phase 5 stops and the
+owner decides, for example voices cloned from their source recordings or a
+spec change.
+
+### Phase 2: Server setting, token, client and discovery (backend)
+
+Review tier: high risk (credentials, a security boundary, a migration, the API
+and shared contracts).
+
+Requirements: R1, R4, R5 (voice lists), R7 (server reasons), D15, D17 data,
+D21. Depends on Phase 1.
+
+Steps:
+
+1. **Migration and storage.** `0005_audiocpp_server` with its ORM model,
+   repository and service (P1).
+2. **Token.** `AUDIOCPP_API_TOKEN` as a deliverable credential (P2): the
+   credential store, desktop delivery (`PUT /_desktop/credentials` accepts
+   it), the origin rule, Compose passthrough, and exclusion from owner model
+   connections.
+3. **Client.** `adapters/voice/audiocpp_client.py` (P3).
+4. **Family metadata.** `scripts/models/audiocpp_families.py` and
+   `resources/audiocpp-families.v1.json` (P4).
+5. **Discovery.** Model listing enriched from P4, Pocket models separated,
+   voice listing, and rate and variant identification by the rule Phase 1
+   chose (P5), cached per server version.
+6. **Routes and capability (P6).** Hosted parity tests show the capability
+   absent there. Regenerate the client (`pnpm openapi-ts` from `src/frontend`)
+   and bump `local-http` once for the PR.
+7. **Fake server.** `tests/audiocpp_support.py` (P16).
+
+Tests:
+
+- **Address validation:** loopback, `localhost`, `*.localhost` and
+  `host.docker.internal` accepted; a LAN address, a public host, credentials in
+  the URL and a non-HTTP scheme refused.
+- **Token:**
+  - sent on every request to the saved server, and to nothing else (including
+    after the address changes to another origin);
+  - never in logs, responses, capabilities or the database;
+  - refused as an owner model connection's key;
+  - desktop delivery applies without a restart.
+- **Client:** request bodies contain only allowlisted fields; oversized lists,
+  oversized audio and malformed SSE fail cleanly with their codes; 401 and 403
+  map to `audiocpp_unauthorized`.
+- **Discovery:** models enriched by family; an unknown family still listed;
+  rate probed once and cached; Pocket models listed separately.
+- **Family catalog:** `audiocpp_families.py check` passes; the confirmed-style
+  rules match only the two named variants.
+- **Migrations:** `tests/test_alembic_fresh_install.py`.
+
+Checks: `uv run pytest -q tests/test_audiocpp_server.py tests/test_audiocpp_client.py tests/test_audiocpp_families.py tests/test_model_key_destinations.py tests/test_runtime_capabilities.py tests/test_alembic_fresh_install.py tests/test_openapi_export.py`;
+`uv run ruff check`; `uv run --no-sync python scripts/repository-boundary/check-python-imports.py`;
+`uv run python scripts/models/audiocpp_families.py check`;
+`pnpm openapi-ts:check` (from `src/frontend`).
+
+Completion: the backend reaches a fake server with and without a token,
+reports every reason, and lists models and voices. Review passes.
+
+### Phase 3: The audio.cpp voice on the finalized-speech path (backend)
+
+Review tier: high risk (shared contracts, chat streaming).
+
+Requirements: R3, R5, R6, R7. Depends on Phase 2.
+
+Steps:
+
+1. **Descriptor refactor.** Replace the Gemini constants in
+   `FinalizedTtsStreamBootstrap` with a provider descriptor (port, label,
+   codes, text preparer, model and voice resolver, output format). Gemini's
+   behaviour and golden frames stay identical.
+2. **Port.** An optional `ChatTurnServices.audiocpp_speech` port, with the local
+   `server/audiocpp_tts_service.py`:
+   - streams from the server (or calls a non-streaming model per segment, P9);
+   - downmixes stereo;
+   - frames at the native rate (`pcm_<rate>`; frame size from the rate in
+     `server/finalized_speech.py`);
+   - generates silence at the run's rate;
+   - applies an in-flight limit and safe error text.
+3. **Dispatch.** `audiocpp` joins the provider Literal, the options allowlist,
+   the server-spoken providers and the no-tag prompt providers. Model and voice
+   resolve on the server from `speech.audiocpp` (P11).
+4. **Text and tone.** Tags stripped and emoji dropped (P10); the style sentence
+   only for `confirmed_style` variants (R6).
+5. **Voices.** A built-in voice is checked against the server's list. A clone
+   uses the bound `audiocpp-reference-v1` content: the `engine_reference` WAV
+   as base64 `voice_ref`, plus the transcript as `reference_text`. Validation
+   for the new codec, and for the optional `engine_reference` role on Pocket's
+   codec, goes in `content_voice.py`. Library and package export leave out
+   audio.cpp clones and strip `engine_reference`.
+6. **Failures.** Each R7 reason produces `tts.error` with its code and leaves
+   the reply visible.
+7. **Golden frames.** Add a golden SSE fixture for an audio.cpp run.
+
+Tests:
+
+- **Finalized cases** in `tests/test_anima_chat_sse.py`, mirrored for
+  `audiocpp`:
+  - a 44.1 kHz model frames as `pcm_44100`, and a stereo model as mono;
+  - a non-streaming model is framed the same way;
+  - the tone sentence reaches a confirmed model only;
+  - no tag reaches any server request;
+  - a missing model, a rejected token, an unreachable server and a mid-stream
+    error each yield their code;
+  - cancellation closes the server stream.
+- **Golden frames:** Gemini's fixture unchanged; the new audio.cpp fixture.
+- **Prompt:** the audio-tag prompt omits tags for `audiocpp`.
+- **Export:** a content package export leaves out an audio.cpp clone and any
+  `engine_reference` file.
+- **Hosted:** a composition with no port produces no speech frames.
+
+Checks: `uv run pytest -q tests/test_anima_chat_sse.py tests/test_chat_sse_golden.py tests/test_gemini_tts.py tests/test_audio_tags.py tests/test_speech_tags_prompt.py tests/test_audiocpp_tts.py tests/test_content_package_voice_export.py`;
+`uv run ruff check`; `pnpm openapi-ts:check`.
+
+Completion: a chat turn with the fake server streams correct frames for both
+rates, every failure is visible, and Gemini is unchanged. Review passes.
+
+### Phase 4: The audio.cpp voice in the app (frontend and desktop vault)
+
+Review tier: high risk (generated client, shared playback, credentials UI).
+
+Requirements: R1 (settings), R3–R7 (UI), D15, D17, P14. Depends on Phases 2–3.
+
+Steps:
+
+1. **Provider.** Provider `audiocpp` in `tts-provider.ts` and `preferences.ts`:
+   offered by capability, never chosen automatically, supported with Web Audio
+   alone. App Settings stops writing a downgrade over a saved `audiocpp`
+   choice (P14).
+2. **Playback.**
+   - `useTtsPlayback` records a per-run mode (browser Pocket, server audio,
+     realtime).
+   - `useFinalizedTtsRuntime` takes each run's rate from `output_format`,
+     decodes little-endian explicitly, carries an odd byte over, tags the PCM
+     tap with the real provider and keeps error codes.
+   - Lip-sync text is stripped of tags and emoji for `audiocpp`.
+   - Add `audiocpp` to the lip-sync provider sets, the product-ui unions and
+     the `useChatSse` frame fields.
+3. **Dispatch.** The dispatch builder for `audiocpp`, after the client is
+   regenerated.
+4. **Server settings.** The "audio.cpp server" section (P14), modelled on
+   `ModelConnectionDialog`, with the no-token warning and a link to the
+   guidance. Desktop: an `audiocpp` vault entry (`AUDIOCPP_API_TOKEN`) and its
+   field in `DesktopCredentialsPanel`. Self-host: the environment variable's
+   name and whether it is set.
+5. **Anima voice section.** A model picker and a voice picker
+   (`GeminiVoicePicker` and `PocketVoiceList` patterns), the language notice
+   (D17), and audio.cpp clones: upload, transcript (required when P4 says so),
+   the browser-written `engine_reference` WAV and a codec-aware clone library.
+   Switching provider asks before unbinding a clone of the other codec.
+6. **Errors and strings.** Codes are worded through `errors:` and
+   `userVisibleCodes.json`. Every string goes through i18n in all five
+   locales, with `audio.cpp` added to `i18n/terms.json` (`keep: true`). Bump
+   the product-ui declaration version if its emitted declarations change.
+   Hosted admission refuses `audiocpp_tts`.
+
+Tests:
+
+- **Vitest:** provider and offers; dispatch; per-rate playback (24 and 44.1 kHz,
+  an odd byte split across frames); the lip-sync provider; the settings section
+  and warning; the credentials panel field; the clone save writing WAV and
+  transcript; no provider downgrade.
+- **Desktop:** the vault accepts and delivers the `audiocpp` entry
+  (`tests/runtime-state.test.ts`).
+- **product-ui chat-lifecycle** cases for `audiocpp`.
+- **Browser test:** the voice settings on the task stack (`pnpm web:test:browser`
+  for the touched specs).
+
+Checks: `pnpm verify`; `pnpm i18n:check`; `pnpm openapi-ts:check`;
+`pnpm desktop:test -- tests/runtime-state.test.ts`; targeted
+`pnpm web:test:browser` specs; `pnpm --filter @animama/product-ui test`.
+
+Manual: on a task stack with a server reached through `host.docker.internal`,
+set the server, choose `audiocpp`, speak with a built-in voice and a clone,
+stop the server and check the visible failure. Desktop size first, then a
+narrow width.
+
+Completion: the owner-visible flow works end to end on the task stack. Review
+passes.
+
+### Phase 5: Pocket through the server, with browser fallback
+
+Review tier: high risk (recovery, shared playback). **Needs G1.**
+
+Requirements: R2, D4 as revised, P9, P10, P13, P15. Depends on Phases 2–4.
+
+Steps:
+
+1. **Backend server mode.**
+   - Pocket with `transport: "server"`, using the chosen Pocket model; the
+     voice the browser resolved is validated against the server's voices (or
+     the P13 route Phase 1 chose) and the Anima's binding.
+   - The Python spell-out port and the shared fixture.
+   - A legacy per-Anima voice catalog holds embeddings, not voice states, so
+     the server cannot use it; the browser engine speaks it as today, emotion
+     voices included.
+   - A clone without `engine_reference`, or a voice the server lacks, returns
+     `pocket_voice_not_on_server`.
+2. **Browser.**
+   - Pocket counts as supported when either the browser or the server can run
+     it.
+   - Server mode is used when `pocket_ready` and the voice is usable there.
+   - The browser engine is not warmed up while server mode is healthy.
+   - `onTtsError` falls back before the skip mark and replays from the first
+     part that did not arrive (P15).
+   - The session remembers voices the server lacks.
+3. **Clone save.** Pocket clones also store an `engine_reference` WAV (P12).
+4. **Voices command.** `scripts/models/audiocpp_pocket_voices.py`, if Phase 1
+   kept P13 route 1, with tests for its copy and verification logic.
+5. **Docs.** Remove the "no Pocket fallback" statement from
+   `docs/frontend/runtime/gemini-tts.md`.
+
+Tests:
+
+- **Spell-out:** the fixture passes in pytest and Vitest.
+- **Golden frames:** for Pocket's server mode.
+- **Fallback:**
+  - an error before any audio speaks the whole reply in the browser;
+  - an error after two parts speaks only the rest;
+  - a voice missing on the server falls back once, then goes straight to the
+    browser.
+- **product-ui lifecycle** cases.
+- **Clone save:** writes the reference.
+
+Checks: `uv run pytest -q tests/test_pocket_server_speech.py tests/test_pocket_speech_text.py tests/test_anima_chat_sse.py tests/test_chat_sse_golden.py tests/test_audiocpp_pocket_voices.py`;
+`pnpm verify`; `pnpm --filter @animama/product-ui test`.
+
+Manual: on a task stack with the server, Pocket's built-in voices and a new
+clone speak through the server; stopping the server mid-reply finishes the
+reply in the browser.
+
+Completion: no reply goes silent across the fault cases. Review passes.
+
+### Phase 6: Guidance, documentation and ADR
+
+Review tier: light (documentation); covered by the final integration review.
+
+Requirements: R8 and the spec's documentation acceptance. Depends on the
+behaviour of Phases 2–5.
+
+Steps:
+
+- **Guidance** in `docs/backend/operations/local-models.md`, "Run an audio.cpp
+  server":
+  - getting audio.cpp on macOS (allowing the unsigned release, or building),
+    Windows and Linux;
+  - a minimal config with a Pocket model and one other model, `--host
+    127.0.0.1`, a non-default port and `--no-ui`; never `--cors-origins` or
+    `--ui-management`;
+  - adding models with audio.cpp's tools and restarting;
+  - protecting the server with `bearer_auth` (the build commands recorded in
+    Phase 1) and entering the token in Animama;
+  - Compose: `host.docker.internal`, and on Linux binding to Docker's bridge
+    address, never all interfaces;
+  - installing Animama's Pocket voices on the server (P13).
+- **Backend docs:** `docs/backend/integrations/voice-and-speech.md` gains an
+  audio.cpp section (provider, tone, tags, errors, Pocket's server mode).
+- **Frontend docs:** `docs/frontend/runtime/voice.md` (the provider, Pocket
+  modes, fallback, sample rates).
+- **ADR 0042** (P19) and a release-note entry.
+
+Checks: link check by review; `python3 scripts/public-release/check_source.py`.
+Markdown is left unformatted by Prettier, per repository practice.
+
+## Final integration review
+
+After Phase 6:
+
+- An independent review of combined acceptance and integration, at the high
+  tier. It covers the light Phases 1 and 6 and reuses still-valid phase
+  evidence.
+- One full initial review, at most two repair rounds.
+- Then, after asking the owner, the full pre-push suite runs once through the
+  heavy slot: `python3 scripts/heavy-slot.py -- make check-test`, and from
+  `src/frontend` `pnpm verify`, `pnpm web:test:browser` and `pnpm prettier:check`.
+- `pnpm e2e:test:fast` runs once against a disposable built stack.
+- `pnpm desktop:runtime:audit -- --platform darwin --arch arm64` confirms the
+  runtime inventory and size are unchanged.
+- The results go in the PR, with the compact revision reference.
+
+## Validation and acceptance
+
+| Spec acceptance | Evidence | Where |
+|---|---|---|
+| R1: address rules; token only to the server, never logged or in the browser | Backend and desktop vault tests | Phases 2, 4 |
+| R1/R4: settings show the server, models and the no-token warning | Frontend tests; G2 | Phase 4; G2 |
+| R2: Pocket through the server, same sound | Server-use tests; G1, then G2 listening | Phases 1, 5; G1, G2 |
+| R2/R7: server stopped before or during a reply; browser finishes; server resumes | Backend and frontend tests; G2 | Phase 5; G2 |
+| R2: new clone through the server, missing voice in the browser | Tests; G2 | Phase 5; G2 |
+| R3/R5: model speaks with lip-sync in built-in and cloned voices at its own rate | Backend and frontend tests; G2 | Phases 3, 4; G2 |
+| R6: tone only to confirmed models; no tags | Backend tests; owner listening at G2 | Phase 3; G2 |
+| R7: each failure shows its reason, reply visible | Backend and frontend tests | Phases 2–4 |
+| Windows flow and Pocket speed numbers | G3 | G3 |
+| Self-host reaches a host server | Task-stack check | Phases 1, 4 |
+| Hosted unchanged | Hosted capability and voice tests | Phases 2–4 |
+| Runtime inventory, notices and size unchanged | Staging audit | Final review |
+| Guidance and docs | Review | Phase 6 |
+
+**G2 (owner, the M5):** a desktop build from this branch with an audio.cpp
+server running:
+
+- set the server, with and without a token;
+- Pocket's built-in voices through the server, A/B with the browser;
+- stop the server mid-reply;
+- an audio.cpp model with a built-in voice and a clone, and the tone on
+  Qwen3-TTS 1.7B CustomVoice;
+- the language notice.
+
+**G3 (owner, Windows PC from source):** run audio.cpp's Windows build as the
+server, set it in Animama, speak Pocket and one other model, and record
+Pocket's speed against browser Pocket.
+
+## Idempotence and recovery
+
+- **Migration:** `0005_audiocpp_server` is forward-only (ADR 0035) and
+  additive; an older build ignores the table.
+- **Turning it off:** clearing the address removes the capability; audio.cpp
+  choices then show their reason and Pocket uses the browser, so the app stays
+  usable. A broken or stopped server has the same effect.
+- **Token:** removing it from the vault or environment stops sending it; a
+  protected server then reports `audiocpp_unauthorized`.
+- **Caches:** model rates and voice lists are cached per server version and
+  dropped when the address or version changes.
+- **Voices command:** copying is idempotent and verifies each file; rerunning
+  replaces only changed files.
+- **Family metadata:** generation is deterministic from the pinned audio.cpp
+  tag; `check` fails on drift.
+
+## Outcomes & Retrospective
+
+Not started.
