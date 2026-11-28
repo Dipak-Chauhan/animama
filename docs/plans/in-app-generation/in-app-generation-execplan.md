@@ -2534,6 +2534,25 @@ Not run by this review: the full pre-push suite and the package-set
 the `@complete-anima` journeys, any browser look at the interface of Phases
 4 to 7, and any live model on what these phases add (G1, G2).
 
+#### Found in the owner's testing, 2026-11-28
+
+On the task stack the owner's first request on a key-based Claude model
+(`claude-haiku-5-5`) failed at once with `generation_run_failed`, before any
+model request. The Anthropic adapter sent every tool as a strict tool, and
+the strict schema conversion rejects `edit_draft` (its `value` has no type)
+and would close `submit_draft`'s clip to an empty object. So no run on a
+Claude key model could have written a draft since Phase 4 listed those
+models. The live key-model check (G2) had not been run, and no test built
+an assistant request through that adapter.
+
+Fix: the adapter sends a tool that declares `strict: false` with its schema
+as written and without `strict`. Only the assistant's tools declare it, so
+chat and Memory Manager requests are unchanged. Tests in
+`tests/test_anthropic_messages_client.py` build each pass's request for both
+intents through the adapter and fail without the fix (9 failed, then 58
+passed); ruff, the format check and mypy pass on the touched files. Not
+verified: a live run on a Claude key model, which still waits for G2.
+
 ### Gates
 
 - **G0.** Owner review of this plan, including D1 to D17. Passed on

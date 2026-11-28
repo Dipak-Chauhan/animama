@@ -220,7 +220,13 @@ def effort_and_thinking(
 
 
 def anthropic_tools(function_tools: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Convert Chat Completions function tools into strict Anthropic tools (D3)."""
+    """Convert Chat Completions function tools into Anthropic tools, strict unless a tool opts out (D3).
+
+    Strict mode closes every object in a schema, so a tool whose arguments
+    hold free-form JSON (a whole clip, an edit's value) declares
+    ``strict: False`` and is sent with its schema as written. Its caller
+    validates the arguments itself.
+    """
 
     tools: list[dict[str, Any]] = []
     for raw_tool in function_tools:
@@ -235,8 +241,12 @@ def anthropic_tools(function_tools: Sequence[Mapping[str, Any]]) -> list[dict[st
         description = clean_str(function.get("description"))
         if description is not None:
             tool["description"] = description
-        tool["input_schema"] = anthropic_strict_schema(parameters if isinstance(parameters, dict) else {})
-        tool["strict"] = True
+        schema = parameters if isinstance(parameters, dict) else {}
+        if function.get("strict") is False:
+            tool["input_schema"] = schema
+        else:
+            tool["input_schema"] = anthropic_strict_schema(schema)
+            tool["strict"] = True
         tools.append(tool)
     return tools
 

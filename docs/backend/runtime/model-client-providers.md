@@ -365,7 +365,10 @@ JSON-shaped parameters built in `anthropic_messages/request.py`:
   type lists such as `["string", "null"]` as `anyOf`, then the SDK's
   `transform_schema` moves constraints Anthropic's strict mode rejects
   (integer bounds, `maxItems`) into descriptions. Local validation still
-  enforces the original schema on the reply and tool arguments.
+  enforces the original schema on the reply and tool arguments. A tool that
+  declares `strict: false`, as the content assistant's tools do because a
+  clip is free-form JSON, is sent with its schema as written and without
+  `strict`; strict mode would close the clip to an empty object.
 - **Web search.** When the turn asks for web search and the row lists
   `web_search` in its native tools, the request adds Anthropic's server tool
   `{type: web_search_20250305, name: web_search, max_uses: 5,

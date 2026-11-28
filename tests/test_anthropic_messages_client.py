@@ -18,10 +18,12 @@ import pytest
 from animama.adapters.model_clients import AnthropicMessagesModelClient
 from animama.adapters.model_clients.anthropic_messages.request import (
     ANTHROPIC_MAX_TOKENS_PER_REQUEST,
+    anthropic_tools,
     messages_request_params,
 )
 from animama.adapters.model_clients.anthropic_messages.schema import anthropic_strict_schema
 from animama.app.chat.memory_tools import memory_tool_specs
+from animama.app.generation import passes as generation_passes, tools as generation_tools
 from animama.app.model_clients import (
     ANTHROPIC_TOOL_RESULT_ITEM_TYPE,
     ANTHROPIC_TOOL_USE_ITEM_TYPE,
@@ -231,6 +233,68 @@ def test_tools_are_strict_with_converted_schemas_and_one_call_at_a_time() -> Non
     assert params["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
     # Keywords strict mode rejects are moved into descriptions, never sent as keys.
     assert '"maxItems":' not in json.dumps(params["tools"])
+
+
+def test_a_tool_declared_non_strict_is_sent_with_its_own_schema() -> None:
+    """Strict mode closes every object, so a tool that takes free-form JSON opts out and is sent as written."""
+
+    parameters = {
+        "type": "object",
+        "properties": {
+            "document": {"type": "object", "description": "Any JSON object."},
+            "value": {"description": "Any JSON value."},
+        },
+        "required": ["document"],
+        "additionalProperties": False,
+    }
+    function = {"name": "store", "description": "Store a document.", "strict": False, "parameters": parameters}
+
+    [tool] = anthropic_tools([{"type": "function", "function": function}])
+
+    assert tool == {"name": "store", "description": "Store a document.", "input_schema": parameters}
+
+
+@pytest.mark.parametrize("strict", [True, None])
+def test_a_tool_is_strict_unless_it_opts_out(strict: bool | None) -> None:
+    parameters = {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}
+    function: dict[str, Any] = {"name": "find", "parameters": parameters}
+    if strict is not None:
+        function["strict"] = strict
+
+    [tool] = anthropic_tools([{"type": "function", "function": function}])
+
+    assert tool["strict"] is True
+    assert tool["input_schema"] == anthropic_strict_schema(parameters)
+
+
+@pytest.mark.parametrize("intent", ["gesture", "reaction"])
+@pytest.mark.parametrize("kind", ["write", "revise", "repair", "review"])
+def test_a_content_assistant_pass_keeps_its_free_form_tool_arguments(kind: Any, intent: Any) -> None:
+    """A clip and an edit value are free-form JSON; a strict schema would admit only an empty clip."""
+
+    spec = generation_passes.PassSpec(
+        kind=kind,
+        model_provider=_provider(),
+        instructions="Write the draft.",
+        message="A shy wave.",
+        prompt_cache_key="cache-key",
+        can_plan=kind == "write",
+        effects=True,
+    )
+    definitions = generation_tools.tool_definitions(kind, intent, can_plan=spec.can_plan, effects=True)
+
+    params = messages_request_params(generation_passes.pass_request(spec, intent))
+
+    assert [tool["name"] for tool in params["tools"]] == [definition["function"]["name"] for definition in definitions]
+    for tool, definition in zip(params["tools"], definitions, strict=True):
+        assert "strict" not in tool
+        assert tool["input_schema"] == definition["function"]["parameters"]
+    submitted = [tool for tool in params["tools"] if tool["name"] == "submit_draft"]
+    for tool in submitted:
+        clip = tool["input_schema"]["properties"]["clip"]
+        assert "additionalProperties" not in clip and "properties" not in clip
+    assert params["tool_choice"] == {"type": "auto", "disable_parallel_tool_use": True}
+    assert "format" not in params.get("output_config", {})
 
 
 def test_structured_output_uses_the_strict_converted_schema() -> None:
